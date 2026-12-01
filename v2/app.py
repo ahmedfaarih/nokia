@@ -293,7 +293,7 @@ def chat_panel(history: list, context_fn, input_key: str, placeholder: str) -> b
     history.append({"role": "user", "content": q})
     with st.spinner(f"{ai_label()} is thinking ..."):
         try:
-            ans = ai.chat(history[:-1], context_fn(), q, **ai_cfg())
+            ans = ai.chat(history[:-1], context_fn(), q, items=items, **ai_cfg())
             history.append({"role": "assistant", "content": ans})
         except Exception as e:
             history.append({"role": "assistant", "content": f"Sorry, I couldn't answer that: {e}"})

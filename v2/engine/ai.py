@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 
 import pandas as pd
@@ -465,12 +466,43 @@ CHAT_INSTRUCTIONS = (
     "plain text, no markdown.")
 
 
+def _mentioned_items_context(items: pd.DataFrame, question: str, max_matches: int = 5) -> str:
+    """A question often names one specific document number that isn't in the capped sample
+    `context` was built from (global/group chat only look at the top-N by risk, and a document
+    someone asks about by number may not be one of those). Pull any row(s) matching a number
+    in the question straight from the full dataset, so "why is doc X ..." always works instead
+    of only working for documents that happened to land in the sample."""
+    tokens = set(re.findall(r"\d{5,}", question))
+    if not tokens or items is None or items.empty or "doc_no" not in items.columns:
+        return ""
+    hits = items[items["doc_no"].astype(str).isin(tokens)]
+    if hits.empty:
+        return ""
+    lines = ["Document(s) named in the question (looked up directly, not from the sample above):"]
+    for _, r in hits.head(max_matches).iterrows():
+        lines.append("  " + _item_line(r))
+        if pd.notna(r.get("explained_by")):
+            lines.append(f"    Why no action is needed: {r['explained_by']}")
+            group = r.get("match_group")
+            if pd.notna(group) and "match_group" in items.columns:
+                sibs = items[(items["match_group"] == group) & (items["item_id"] != r["item_id"])]
+                if not sibs.empty:
+                    lines.append(f"    Nets to zero with ({len(sibs)}):")
+                    lines += ["      " + _item_line(s) for _, s in sibs.head(10).iterrows()]
+    return "\n".join(lines)
+
+
 def chat(history: list[dict], context: str, question: str, api_key: str | None = None,
-         model: str | None = None, provider: str = "claude", max_tokens: int = 400) -> str:
+         model: str | None = None, provider: str = "claude", max_tokens: int = 400,
+         items: pd.DataFrame | None = None) -> str:
     """One turn of a grounded chat. `history` is the prior turns (list of
     {"role": "user"|"assistant", "content": str}), `context` is the capped data
-    dump built by build_global_context/build_item_context."""
-    prompt = f"{CHAT_INSTRUCTIONS}\n\nData:\n{context}\n\nQuestion: {question}"
+    dump built by build_global_context/build_group_context/build_item_context.
+    `items` (optional, the full uploaded dataset) is used only to look up a document
+    number named directly in the question - see _mentioned_items_context."""
+    extra = _mentioned_items_context(items, question) if items is not None else ""
+    full_context = context + ("\n\n" + extra if extra else "")
+    prompt = f"{CHAT_INSTRUCTIONS}\n\nData:\n{full_context}\n\nQuestion: {question}"
     return _call(prompt, api_key, model, max_tokens, provider, history=history)
 
 
