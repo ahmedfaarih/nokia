@@ -514,7 +514,7 @@ if ss.view is not None:
                 ai_button("Write item comment with AI", ikey,
                           lambda: ai.write_item_comment(it, **ai_cfg()))
         chat_bubble("Ask about this item", ss.chat_item.setdefault(ikey, []),
-                    lambda: ai.build_item_context(it), f"chat_input_{ikey}",
+                    lambda: ai.build_item_context(it, items), f"chat_input_{ikey}",
                     "Ask why this item was flagged ...")
     else:
         chat_bubble("Ask about this group", ss.chat_group.setdefault(gkey, []),
@@ -653,7 +653,8 @@ with st.container(border=True):
 
 if explained_it is not None:
     eikey = f"item|{explained_it['item_id']}"
-    chat_bubble("Ask about this item", ss.chat_item.setdefault(eikey, []), lambda: ai.build_item_context(explained_it),
+    chat_bubble("Ask about this item", ss.chat_item.setdefault(eikey, []),
+                lambda: ai.build_item_context(explained_it, items),
                 f"chat_input_{eikey}", "Ask why this item needed no action ...")
 else:
     chat_bubble("Ask about this data", ss.chat_global, lambda: ai.build_global_context(res, kk),

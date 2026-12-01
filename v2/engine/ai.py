@@ -534,11 +534,15 @@ def build_group_context(items: pd.DataFrame, problem: str, owner: str, action: s
     return "\n".join(lines)
 
 
-def build_item_context(item: pd.Series) -> str:
+def build_item_context(item: pd.Series, all_items: pd.DataFrame | None = None, max_siblings: int = 15) -> str:
     """Capped context for the per-item chat - the same facts write_item_comment already
     builds its prompt from, so the chat can't drift beyond what that feature already trusts.
     Works for an explained item too (no due date, no owner/action) - include explained_by
-    when the item has one, so "why did this need no action" is answerable, not just "why flagged"."""
+    when the item has one, so "why did this need no action" is answerable, not just "why flagged".
+
+    `all_items` (optional, the full uploaded dataset) lets a "nets to zero / reversal" item name
+    the actual other item(s) it was paired with via match_group - without it, those document
+    numbers simply aren't in the data the chat is grounded in, and it must say it can't answer."""
     due = item["due_date"] if pd.notna(item["due_date"]) else "n/a - no action needed"
     lines = [
         f"Working group: {item['work_group']} | Entity: {item['cocd']} | Account: {item['account']} "
@@ -549,4 +553,10 @@ def build_item_context(item: pd.Series) -> str:
     ]
     if pd.notna(item.get("explained_by")):
         lines.append(f"Why no action is needed: {item['explained_by']}")
+        group = item.get("match_group")
+        if pd.notna(group) and all_items is not None and "match_group" in all_items.columns:
+            siblings = all_items[(all_items["match_group"] == group) & (all_items["item_id"] != item["item_id"])]
+            if not siblings.empty:
+                lines.append(f"Other item(s) it nets to zero with ({len(siblings)}):")
+                lines += ["  " + _item_line(r) for _, r in siblings.head(max_siblings).iterrows()]
     return "\n".join(lines)
