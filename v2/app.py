@@ -108,12 +108,29 @@ h1, h2, h3 {{color:{NAVY}; letter-spacing:-.015em}}
 .step b {{display:block;font-size:.95rem;color:{NAVY};margin-bottom:2px}}
 .step span {{color:{GREY};font-size:.86rem;line-height:1.45}}
 .reason {{background:#FFF1F3;border-left:3px solid {RED};padding:9px 12px;border-radius:10px;margin:6px 0;font-size:.88rem;color:{NAVY}}}
+.reason-ok {{background:#E9FAF3;border-left:3px solid {GREEN};padding:9px 12px;border-radius:10px;margin:6px 0;font-size:.88rem;color:{NAVY}}}
 .ai-tag {{display:inline-block;background:#E6EEFF;color:{BLUE};font-size:.7rem;font-weight:700;padding:3px 10px;border-radius:999px;letter-spacing:.05em}}
 .foot {{color:#8A93A6;font-size:.75rem;text-align:center;margin-top:28px}}
+/* floating chat bubble, bottom-right, classic website widget style - icon only, no label text */
+.st-key-global_chat_popover {{position:fixed; right:28px; bottom:28px; z-index:1000}}
+.st-key-global_chat_popover button {{
+  width:56px; height:56px; border-radius:50% !important; padding:0 !important;
+  background:{GRAD} !important; border:none !important; box-shadow:0 10px 28px rgba(0,17,53,.32);
+  display:flex; align-items:center; justify-content:center;
+  transition:transform .18s ease, box-shadow .18s ease}}
+.st-key-global_chat_popover button p {{display:none}}
+.st-key-global_chat_popover button [data-testid="stIconMaterial"] {{color:white; font-size:1.5rem}}
+.st-key-global_chat_popover button:hover {{
+  transform:translateY(-3px) scale(1.07); box-shadow:0 14px 34px rgba(0,17,53,.4)}}
+.st-key-global_chat_popover [data-testid="stPopoverBody"] {{min-width:360px}}
+/* hide only the popover's own expand_more/less chevron, not our forum icon - the chevron sits
+   one DOM level shallower than the icon (which is wrapped an extra level by the tooltip) */
+.st-key-global_chat_popover button[data-testid="stPopoverButton"] > div > div > span > span[data-testid="stIconMaterial"] {{display:none !important}}
 </style>""", unsafe_allow_html=True)
 
 ss = st.session_state
 for k, v in {"res": None, "upload_key": 0, "view": None, "todo_key": 0, "ai_text": {}, "analysing": False,
+             "chat_global": [], "chat_item": {}, "chat_group": {},
              "ai_provider": next((p for p, e in [("groq", "GROQ_API_KEY"), ("gemini", "GEMINI_API_KEY"),
                                                  ("claude", "ANTHROPIC_API_KEY")] if os.environ.get(e)), "groq"),
              "ai_keys": {"claude": os.environ.get("ANTHROPIC_API_KEY", ""),
@@ -130,6 +147,9 @@ def reset():
     for k in ["res", "files", "excel", "view"]:
         ss[k] = None
     ss.ai_text = {}
+    ss.chat_global = []
+    ss.chat_item = {}
+    ss.chat_group = {}
     ss.upload_key += 1
 
 
@@ -160,6 +180,23 @@ def esc(x):
     except (TypeError, ValueError):
         missing = False
     return "-" if missing or str(x).strip() == "" else html.escape(str(x))
+
+
+EXPLAIN_LABELS = {"Explained (nets to zero)": "Nets to zero / reversal pairs",
+                  "List component": "List component (sub-ledger supported)",
+                  "Timing item": "Timing item (clears next cycle)"}
+
+
+def explained_reason(r) -> str:
+    """Why this item needed no human action - the same explained_by text the detectors
+    already write (match_group pairs, reversals), or the category rule for List/Timing items."""
+    if pd.notna(r["explained_by"]):
+        return r["explained_by"]
+    if r["recon_class"] == "List component":
+        return f"'{r['category']}' is a list/sub-ledger supported category - not treated as a risk item"
+    if r["recon_class"] == "Timing item":
+        return f"'{r['category']}' is a timing category - expected to clear in the normal cycle"
+    return "Explained automatically"
 
 
 KEY_HELP = {"claude": "Get one at console.anthropic.com (paid, about 1 cent per comment).",
@@ -235,6 +272,41 @@ def ai_settings():
                    "(nothing leaves the laptop with Ollama). AI output is a draft - the preparer reviews it.")
 
 
+def chat_panel(history: list, context_fn, input_key: str, placeholder: str) -> bool:
+    """Render a chat transcript + input box, send one turn through ai.chat, and append the
+    reply to `history` in place. Shared by the global chat and the per-item chat - same
+    grounding/error handling as the rest of the AI features (ai.chat only answers from the
+    capped data context_fn() builds). Returns True if a turn was answered (caller reruns)."""
+    for turn in history:
+        with st.chat_message(turn["role"]):
+            st.write(turn["content"])
+    q = st.chat_input(placeholder, key=input_key)
+    if not q:
+        return False
+    history.append({"role": "user", "content": q})
+    with st.spinner(f"{ai_label()} is thinking ..."):
+        try:
+            ans = ai.chat(history[:-1], context_fn(), q, **ai_cfg())
+            history.append({"role": "assistant", "content": ans})
+        except Exception as e:
+            history.append({"role": "assistant", "content": f"Sorry, I couldn't answer that: {e}"})
+    return True
+
+
+def chat_bubble(heading: str, history: list, context_fn, input_key: str, placeholder: str):
+    """The one floating bottom-right chat bubble (fixed via CSS, see .st-key-global_chat_popover).
+    Icon-only trigger, hover shows the tooltip. What it's grounded in changes with where you are
+    in the app - the whole dataset on the dashboard, the group on a drill-in page, or a single
+    item once you've selected one - but it's always the same bubble, not a separate widget per view."""
+    with st.popover("Chat", icon=":material/forum:", help=heading, key="global_chat_popover"):
+        st.markdown(f"**{heading}**")
+        if not ai_ready():
+            st.caption("Set up an LLM under **AI settings** (top right) to ask questions about this.")
+            return
+        if chat_panel(history, context_fn, input_key, placeholder):
+            st.rerun()
+
+
 # =========================================================== EMPTY STATE ===
 if ss.res is None:
     st.markdown(brand("Balance sheet reconciliation"), unsafe_allow_html=True)
@@ -292,6 +364,7 @@ if ss.res is None:
 
 # ============================================================ HEADER ===
 res, items = ss.res, ss.res["items"]
+kk = kpis(items)
 plan = res["action_plan"].copy()
 plan["Problem"] = plan["issue_type"].map(PLAIN).fillna(plan["issue_type"])
 plan["Priority"] = plan["priority"].map(PRIO)
@@ -431,10 +504,16 @@ if ss.view is not None:
                     st.text_area("ic", it["suggested_comment"], height=110, label_visibility="collapsed", key=f"tt_{ikey}")
                 ai_button("Write item comment with AI", ikey,
                           lambda: ai.write_item_comment(it, **ai_cfg()))
+        chat_bubble("Ask about this item", ss.chat_item.setdefault(ikey, []),
+                    lambda: ai.build_item_context(it), f"chat_input_{ikey}",
+                    "Ask why this item was flagged ...")
+    else:
+        chat_bubble("Ask about this group", ss.chat_group.setdefault(gkey, []),
+                    lambda: ai.build_group_context(det, g["Problem"], g["owner_team"], g["action"], g["due_date"]),
+                    f"chat_input_{gkey}", "Ask about this group of items ...")
     st.stop()
 
 # ============================================================ DASHBOARD ===
-kk = kpis(items)
 hero(f"Reconciliation date {rd:%d %B %Y}",
      f"{kk['Items explained automatically (%)']:.0f}% of {kk['Open items']:,} open items explained automatically",
      f"{kk['Required Adjustment Items']:,} need fixing in SAP and {kk['Items needing human review']:,} need a human look. "
@@ -516,4 +595,58 @@ with st.container(border=True):
             ss.view = p.iloc[sel[0]].to_dict()
             ss.todo_key += 1          # clear the selection so "Back" returns to a clean list
             st.rerun()
+
+st.write("")
+explained_it = None
+with st.container(border=True):
+    st.markdown("<div class='h'>Explained automatically</div><div class='hint'>No action needed - these didn't "
+                "make the to-do list. Click one to see why.</div>", unsafe_allow_html=True)
+    explained = f[f["recon_class"].isin(list(EXPLAIN_LABELS))]
+    if explained.empty:
+        st.markdown("<div class='sub'>Nothing explained automatically for this selection.</div>", unsafe_allow_html=True)
+    else:
+        cnt = explained["recon_class"].map(EXPLAIN_LABELS).value_counts()
+        mx = cnt.max()
+        rows = "".join(
+            f"<div class='bar-row'><div class='lbl'>{esc(name)}</div><div class='bar-track'><div class='bar-fill' "
+            f"style='width:{max(n / mx * 100, 1.2):.1f}%;background:{GREEN}'></div></div><div class='num'>{n:,}</div></div>"
+            for name, n in cnt.items())
+        st.markdown(rows, unsafe_allow_html=True)
+        st.write("")
+        etbl = explained[["doc_no", "posting_date", "age_days", "amount_lc", "curr_lc", "text", "recon_class"]].copy()
+        etbl["Why"] = explained.apply(explained_reason, axis=1)
+        etbl["recon_class"] = etbl["recon_class"].map(EXPLAIN_LABELS)
+        eev = st.dataframe(etbl.head(500), hide_index=True, width="stretch", height=260, on_select="rerun",
+                           selection_mode="single-row", key="explained_items",
+                           column_config={"doc_no": "SAP document", "posting_date": st.column_config.DateColumn("Posted", format="DD.MM.YYYY"),
+                                          "age_days": st.column_config.NumberColumn("Age (days)", format="%d"),
+                                          "amount_lc": st.column_config.NumberColumn("Amount", format="%.2f"),
+                                          "curr_lc": "Curr.", "text": st.column_config.TextColumn("SAP text", width="large"),
+                                          "recon_class": "Type", "Why": st.column_config.TextColumn("Why", width="large")})
+        esel = eev.selection.rows if eev and eev.selection else []
+        if esel:
+            explained_it = explained.iloc[esel[0]]
+            st.write("")
+            with st.container(border=True):
+                st.markdown(f"<div class='h'>SAP document {esc(explained_it['doc_no'])}</div>", unsafe_allow_html=True)
+                el, er = st.columns([1, 1.2], gap="large")
+                with el:
+                    ef = {"Amount": f"{explained_it['amount_lc']:,.2f} {esc(explained_it['curr_lc'])} (EUR {explained_it['amount_eur']:,.0f})",
+                          "Posted": f"{pd.to_datetime(explained_it['posting_date']):%d.%m.%Y} · {int(explained_it['age_days']):,} days ago",
+                          "SAP text": esc(explained_it["text"]), "Header text": esc(explained_it["header_text"]),
+                          "Reference": esc(explained_it["reference"]), "Trading partner": esc(explained_it["partner"]),
+                          "Category": esc(explained_it["category"])}
+                    st.markdown("<div class='facts'>" + "".join(f"<div><span>{k}</span><span>{v}</span></div>"
+                                                                 for k, v in ef.items()) + "</div>", unsafe_allow_html=True)
+                with er:
+                    st.markdown("**Why no action is needed**")
+                    st.markdown(f"<div class='reason-ok'>{esc(explained_reason(explained_it))}</div>", unsafe_allow_html=True)
+
+if explained_it is not None:
+    eikey = f"item|{explained_it['item_id']}"
+    chat_bubble("Ask about this item", ss.chat_item.setdefault(eikey, []), lambda: ai.build_item_context(explained_it),
+                f"chat_input_{eikey}", "Ask why this item needed no action ...")
+else:
+    chat_bubble("Ask about this data", ss.chat_global, lambda: ai.build_global_context(res, kk),
+                "global_chat_input", "Ask about the uploaded data ...")
 st.markdown(FOOT, unsafe_allow_html=True)

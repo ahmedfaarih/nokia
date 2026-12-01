@@ -209,14 +209,16 @@ def _gemini_rank(name: str):
     return (tier + (3 if unstable else 0), v, name)
 
 
-def _gemini(prompt: str, key: str, model: str, max_tokens: int) -> str:
+def _gemini(prompt: str, key: str, model: str, max_tokens: int, history: list[dict] | None = None) -> str:
     """Gemini via streaming (SSE): text arrives in pieces, so a slow answer does not hit
     the read timeout. Thinking is set to 'low' for speed; if the model does not accept
     that setting, the request is retried without it."""
     import urllib.error
     import urllib.request
+    turns = [{"role": "model" if h["role"] == "assistant" else "user", "parts": [{"text": h["content"]}]}
+             for h in (history or [])]
     base = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "contents": turns + [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"maxOutputTokens": max(max_tokens * 6, 2048), "temperature": 0.3}}
     variants = [{"thinkingLevel": "low"}, {"thinkingBudget": 0}, None]
     last_err = None
@@ -265,7 +267,8 @@ def _gemini(prompt: str, key: str, model: str, max_tokens: int) -> str:
     raise AIError(f"Gemini rejected the request: {last_err}")
 
 
-def _gemini_with_fallback(prompt: str, key: str, model: str, max_tokens: int) -> str:
+def _gemini_with_fallback(prompt: str, key: str, model: str, max_tokens: int,
+                           history: list[dict] | None = None) -> str:
     """Free-tier Gemini is often 'busy' (503/429). Retry the chosen model once after a short
     pause, then automatically try the next stable flash models from the user's list."""
     import time
@@ -274,7 +277,7 @@ def _gemini_with_fallback(prompt: str, key: str, model: str, max_tokens: int) ->
     for i, m in enumerate(candidates):
         for attempt in range(2 if i == 0 else 1):
             try:
-                text = _gemini(prompt, key, m, max_tokens)
+                text = _gemini(prompt, key, m, max_tokens, history=history)
                 LAST_MODEL["name"] = m
                 return text
             except BusyError as e:
@@ -285,12 +288,14 @@ def _gemini_with_fallback(prompt: str, key: str, model: str, max_tokens: int) ->
                   "This is on Google's side - wait a minute and try again, or use another provider.") from last
 
 
-def _compat(provider: str, prompt: str, key: str, model: str, max_tokens: int) -> str:
+def _compat(provider: str, prompt: str, key: str, model: str, max_tokens: int,
+            history: list[dict] | None = None) -> str:
     headers = {"Authorization": f"Bearer {key}"}
     if provider == "openrouter":
         headers.update({"HTTP-Referer": "https://github.com/reconradar", "X-Title": "ReconRadar"})
     body = {"model": model, "temperature": 0.3, "max_tokens": max(max_tokens * 4, 1024),
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]}
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *(history or []),
+                         {"role": "user", "content": prompt}]}
     data = _http("POST", f"{COMPAT[provider]}/chat/completions", body, headers=headers, timeout=120)
     choices = data.get("choices") or []
     text = (choices[0].get("message", {}).get("content") or "") if choices else ""
@@ -301,7 +306,8 @@ def _compat(provider: str, prompt: str, key: str, model: str, max_tokens: int) -
     return text.strip()
 
 
-def _with_fallback(provider: str, prompt: str, key: str, model: str, max_tokens: int) -> str:
+def _with_fallback(provider: str, prompt: str, key: str, model: str, max_tokens: int,
+                    history: list[dict] | None = None) -> str:
     """Retry once if the model is busy / rate-limited, then try up to 3 other models."""
     import time
     tried, last = [], None
@@ -309,7 +315,7 @@ def _with_fallback(provider: str, prompt: str, key: str, model: str, max_tokens:
     for i, m in enumerate([model] + others):
         for attempt in range(2 if i == 0 else 1):
             try:
-                text = _compat(provider, prompt, key, m, max_tokens)
+                text = _compat(provider, prompt, key, m, max_tokens, history=history)
                 LAST_MODEL["name"] = m
                 return text
             except BusyError as e:
@@ -352,7 +358,7 @@ def list_models(provider: str, api_key: str | None = None) -> list[str]:
 
 
 def _call(prompt: str, api_key: str | None = None, model: str | None = None, max_tokens: int = 500,
-          provider: str = "claude") -> str:
+          provider: str = "claude", history: list[dict] | None = None) -> str:
     if provider == "claude":
         try:
             import anthropic
@@ -361,7 +367,7 @@ def _call(prompt: str, api_key: str | None = None, model: str | None = None, max
         try:
             client = anthropic.Anthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
             msg = client.messages.create(model=model or MODEL, max_tokens=max_tokens, system=SYSTEM_PROMPT,
-                                         messages=[{"role": "user", "content": prompt}])
+                                         messages=[*(history or []), {"role": "user", "content": prompt}])
         except anthropic.APIStatusError as e:
             raise AIError(_friendly(e.status_code, str(e))) from None
         except anthropic.APIConnectionError:
@@ -373,17 +379,24 @@ def _call(prompt: str, api_key: str | None = None, model: str | None = None, max
         key = api_key or os.environ.get(f"{provider.upper()}_API_KEY", "")
         if not key:
             raise AIError("Add your API key under AI settings.")
-        return _with_fallback(provider, prompt, key, model, max_tokens)
+        return _with_fallback(provider, prompt, key, model, max_tokens, history=history)
 
     if provider == "gemini":
-        return _gemini_with_fallback(prompt, api_key or os.environ.get("GEMINI_API_KEY", ""), model, max_tokens)
+        return _gemini_with_fallback(prompt, api_key or os.environ.get("GEMINI_API_KEY", ""), model, max_tokens,
+                                      history=history)
 
     if provider == "ollama":
-        body = {"model": model, "stream": False, "options": {"temperature": 0.3, "num_predict": max_tokens * 2},
-                "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]}
+        # think=False: some local models spend their whole token budget on a hidden
+        # "thinking" phase (returned separately, not in `content`) and never reach the
+        # actual answer, which otherwise comes back as an empty string. Turning it off
+        # is also much faster for a reasoning model that does not need to reason here.
+        body = {"model": model, "stream": False, "think": False,
+                "options": {"temperature": 0.3, "num_predict": max_tokens * 2},
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *(history or []),
+                             {"role": "user", "content": prompt}]}
         data = _http("POST", f"{OLLAMA_URL}/api/chat", body, timeout=300)
         text = data.get("message", {}).get("content", "")
-        # some local models wrap their reasoning in <think> tags - keep only the answer
+        # older local models wrap their reasoning in <think> tags inside content itself
         if "</think>" in text:
             text = text.split("</think>", 1)[1]
         LAST_MODEL["name"] = model
@@ -438,3 +451,102 @@ def write_item_comment(item: pd.Series, api_key: str | None = None, model: str |
         f"System classification: {item['recon_class']} | Problem: {item['issue_type']}\n"
         f"Responsible: {item['owner_team']} | Action: {item['action']} | Due: {item['due_date']}")
     return _call(prompt, api_key, model, 300, provider)
+
+
+# ---------------------------------------------------------------------------
+# Chat: free-form follow-up questions, grounded only in capped samples of the
+# real uploaded data (same discipline as write_group_comment/write_item_comment
+# above - never the whole dataframe, always a bounded sample with a reason).
+# ---------------------------------------------------------------------------
+CHAT_INSTRUCTIONS = (
+    "Answer the question using only the reconciliation data given below - never invent numbers, "
+    "accounts, entities or document numbers that are not in it. If the data below does not contain "
+    "enough to answer, say so plainly instead of guessing. Keep the answer short (a few sentences), "
+    "plain text, no markdown.")
+
+
+def chat(history: list[dict], context: str, question: str, api_key: str | None = None,
+         model: str | None = None, provider: str = "claude", max_tokens: int = 400) -> str:
+    """One turn of a grounded chat. `history` is the prior turns (list of
+    {"role": "user"|"assistant", "content": str}), `context` is the capped data
+    dump built by build_global_context/build_item_context."""
+    prompt = f"{CHAT_INSTRUCTIONS}\n\nData:\n{context}\n\nQuestion: {question}"
+    return _call(prompt, api_key, model, max_tokens, provider, history=history)
+
+
+def build_global_context(res: dict, kpi_dict: dict, max_items: int = 20, max_accounts: int = 25,
+                          max_plan_rows: int = 30) -> str:
+    """Capped, dataset-level context for the global chat: KPIs in full (tiny), plus
+    bounded samples of accounts/to-do rows/items - the same head(n) discipline used
+    elsewhere in this file, so a chat answer is grounded the same way a comment is."""
+    lines = ["KPIs (whole uploaded dataset):"]
+    for k, v in kpi_dict.items():
+        lines.append(f"  {k}: {v}")
+
+    accounts = res.get("accounts")
+    if accounts is not None and not accounts.empty and "account_risk" in accounts.columns:
+        cols = [c for c in ["work_group", "cocd", "account", "account_desc", "items", "balance_eur",
+                            "rai_eur", "auto_explained_pct", "account_risk", "top_issue"]
+                if c in accounts.columns]
+        top = accounts.sort_values("account_risk", ascending=False).head(max_accounts)
+        lines.append(f"\nTop {len(top)} accounts by risk:")
+        for _, r in top.iterrows():
+            lines.append("  " + " | ".join(f"{c}={_s(r[c])}" for c in cols))
+
+    plan = res.get("action_plan")
+    if plan is not None and not plan.empty and "value_eur" in plan.columns:
+        cols = [c for c in ["work_group", "cocd", "account", "issue_type", "owner_team", "action",
+                            "items", "value_eur", "priority", "due_date"] if c in plan.columns]
+        top = plan.sort_values("value_eur", ascending=False).head(max_plan_rows)
+        lines.append(f"\nTop {len(top)} to-do rows by value:")
+        for _, r in top.iterrows():
+            lines.append("  " + " | ".join(f"{c}={_s(r[c])}" for c in cols))
+
+    items = res.get("items")
+    if items is not None and not items.empty and "risk_score" in items.columns:
+        top = items.sort_values("risk_score", ascending=False).head(max_items)
+        lines.append(f"\nTop {len(top)} highest-risk individual items:")
+        for _, r in top.iterrows():
+            lines.append("  " + _item_line(r))
+
+    return "\n".join(lines)
+
+
+def build_group_context(items: pd.DataFrame, problem: str, owner: str, action: str, due) -> str:
+    """Capped context for the group-level chat (drill-in view, no single item selected) -
+    the same facts write_group_comment already builds its prompt from."""
+    r0 = items.iloc[0]
+    by_cur = items.groupby("curr_lc")["amount_lc"].sum()
+    texts = items["text"].fillna("(blank)").value_counts().head(8)
+    sample = items.sort_values("risk_score", ascending=False).head(15)
+    lines = [
+        f"Working group: {r0['work_group']} | ERP: {r0['erp']} | Entity: {r0['cocd']}",
+        f"Account: {r0['account']} {r0['account_desc']}",
+        f"Problem found by the system: {problem}",
+        f"Open items in group: {len(items)} | Net amount: "
+        + ", ".join(f"{v:,.2f} {k}" for k, v in by_cur.items()),
+        f"Posting dates {pd.to_datetime(items['posting_date']).min():%d.%m.%Y} to "
+        f"{pd.to_datetime(items['posting_date']).max():%d.%m.%Y} | Oldest {int(items['age_days'].max())} days",
+        "Most common SAP texts: " + "; ".join(f"'{t}' x{n}" for t, n in texts.items()),
+        f"Responsible: {owner} | Required action: {action} | Due: {due}",
+        "Highest-risk items:",
+    ] + [_item_line(r) for _, r in sample.iterrows()]
+    return "\n".join(lines)
+
+
+def build_item_context(item: pd.Series) -> str:
+    """Capped context for the per-item chat - the same facts write_item_comment already
+    builds its prompt from, so the chat can't drift beyond what that feature already trusts.
+    Works for an explained item too (no due date, no owner/action) - include explained_by
+    when the item has one, so "why did this need no action" is answerable, not just "why flagged"."""
+    due = item["due_date"] if pd.notna(item["due_date"]) else "n/a - no action needed"
+    lines = [
+        f"Working group: {item['work_group']} | Entity: {item['cocd']} | Account: {item['account']} "
+        f"{item['account_desc']}",
+        f"Item: {_item_line(item)}",
+        f"System classification: {item['recon_class']} | Problem: {item['issue_type']}",
+        f"Responsible: {item['owner_team']} | Action: {item['action']} | Due: {due}",
+    ]
+    if pd.notna(item.get("explained_by")):
+        lines.append(f"Why no action is needed: {item['explained_by']}")
+    return "\n".join(lines)
