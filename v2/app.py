@@ -195,15 +195,9 @@ EXPLAIN_LABELS = {"Explained (nets to zero)": "Nets to zero / reversal pairs",
 
 
 def explained_reason(r) -> str:
-    """Why this item needed no human action - the same explained_by text the detectors
-    already write (match_group pairs, reversals), or the category rule for List/Timing items."""
-    if pd.notna(r["explained_by"]):
-        return r["explained_by"]
-    if r["recon_class"] == "List component":
-        return f"'{r['category']}' is a list/sub-ledger supported category - not treated as a risk item"
-    if r["recon_class"] == "Timing item":
-        return f"'{r['category']}' is a timing category - expected to clear in the normal cycle"
-    return "Explained automatically"
+    """Why this item needed no human action. Delegates to ai.explain_no_action so the UI and
+    the chat context always give the same basis for the same item."""
+    return ai.explain_no_action(r)
 
 
 KEY_HELP = {"claude": "Get one at console.anthropic.com (paid, about 1 cent per comment).",

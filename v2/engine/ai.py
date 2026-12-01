@@ -460,19 +460,26 @@ def write_item_comment(item: pd.Series, api_key: str | None = None, model: str |
 # above - never the whole dataframe, always a bounded sample with a reason).
 # ---------------------------------------------------------------------------
 CHAT_INSTRUCTIONS = (
-    "Answer the question using only the reconciliation data given below - never invent numbers, "
-    "accounts, entities or document numbers that are not in it. If the data below does not contain "
-    "enough to answer, say so plainly instead of guessing. Keep the answer short (a few sentences), "
-    "plain text, no markdown.")
+    "Answer the question using only the reconciliation data given below plus anything already "
+    "established earlier in this conversation - never invent numbers, accounts, entities or "
+    "document numbers that are neither. A follow-up question (e.g. 'what else about that one') "
+    "refers back to whatever document or item the conversation was already discussing - don't "
+    "treat it as a fresh question with no data just because this turn's data section doesn't "
+    "repeat it. If neither the data below nor the earlier conversation contains enough to answer, "
+    "say so plainly instead of guessing. Keep the answer short (a few sentences), plain text, no "
+    "markdown.")
 
 
-def _mentioned_items_context(items: pd.DataFrame, question: str, max_matches: int = 5) -> str:
+def _mentioned_items_context(items: pd.DataFrame, question: str, history: list[dict] | None = None,
+                              max_matches: int = 5) -> str:
     """A question often names one specific document number that isn't in the capped sample
     `context` was built from (global/group chat only look at the top-N by risk, and a document
     someone asks about by number may not be one of those). Pull any row(s) matching a number
-    in the question straight from the full dataset, so "why is doc X ..." always works instead
-    of only working for documents that happened to land in the sample."""
-    tokens = set(re.findall(r"\d{5,}", question))
+    in the question - or anywhere earlier in this chat, e.g. "what else about that document?"
+    with no number in it - straight from the full dataset, so a document stays answerable for
+    the rest of the conversation once it has been named once, not only on the turn that named it."""
+    texts = [question] + [t.get("content", "") for t in (history or [])]
+    tokens = set(re.findall(r"\d{5,}", " ".join(texts)))
     if not tokens or items is None or items.empty or "doc_no" not in items.columns:
         return ""
     hits = items[items["doc_no"].astype(str).isin(tokens)]
@@ -481,8 +488,8 @@ def _mentioned_items_context(items: pd.DataFrame, question: str, max_matches: in
     lines = ["Document(s) named in the question (looked up directly, not from the sample above):"]
     for _, r in hits.head(max_matches).iterrows():
         lines.append("  " + _item_line(r))
-        if pd.notna(r.get("explained_by")):
-            lines.append(f"    Why no action is needed: {r['explained_by']}")
+        if r.get("recon_class") in ("Explained (nets to zero)", "List component", "Timing item"):
+            lines.append(f"    Why no action is needed: {explain_no_action(r)}")
             group = r.get("match_group")
             if pd.notna(group) and "match_group" in items.columns:
                 sibs = items[(items["match_group"] == group) & (items["item_id"] != r["item_id"])]
@@ -500,7 +507,7 @@ def chat(history: list[dict], context: str, question: str, api_key: str | None =
     dump built by build_global_context/build_group_context/build_item_context.
     `items` (optional, the full uploaded dataset) is used only to look up a document
     number named directly in the question - see _mentioned_items_context."""
-    extra = _mentioned_items_context(items, question) if items is not None else ""
+    extra = _mentioned_items_context(items, question, history) if items is not None else ""
     full_context = context + ("\n\n" + extra if extra else "")
     prompt = f"{CHAT_INSTRUCTIONS}\n\nData:\n{full_context}\n\nQuestion: {question}"
     return _call(prompt, api_key, model, max_tokens, provider, history=history)
@@ -566,6 +573,21 @@ def build_group_context(items: pd.DataFrame, problem: str, owner: str, action: s
     return "\n".join(lines)
 
 
+def explain_no_action(r) -> str:
+    """Why this item needed no human action - the real basis, for both chat context and the
+    UI's "Explained automatically" table (app.py's explained_reason delegates here so the two
+    never drift apart). `explained_by` covers net-zero/reversal pairs (set by detectors.py);
+    List/Timing items are never given an explained_by - they're explained by their category
+    matching a rule-pack list instead, so that case needs its own text, not a blank."""
+    if pd.notna(r.get("explained_by")):
+        return r["explained_by"]
+    if r.get("recon_class") == "List component":
+        return f"'{r['category']}' is a list/sub-ledger supported category - not treated as a risk item"
+    if r.get("recon_class") == "Timing item":
+        return f"'{r['category']}' is a timing category - expected to clear in the normal cycle"
+    return "Explained automatically"
+
+
 def build_item_context(item: pd.Series, all_items: pd.DataFrame | None = None, max_siblings: int = 15) -> str:
     """Capped context for the per-item chat - the same facts write_item_comment already
     builds its prompt from, so the chat can't drift beyond what that feature already trusts.
@@ -583,8 +605,8 @@ def build_item_context(item: pd.Series, all_items: pd.DataFrame | None = None, m
         f"System classification: {item['recon_class']} | Problem: {item['issue_type']}",
         f"Responsible: {item['owner_team']} | Action: {item['action']} | Due: {due}",
     ]
-    if pd.notna(item.get("explained_by")):
-        lines.append(f"Why no action is needed: {item['explained_by']}")
+    if item.get("recon_class") in ("Explained (nets to zero)", "List component", "Timing item"):
+        lines.append(f"Why no action is needed: {explain_no_action(item)}")
         group = item.get("match_group")
         if pd.notna(group) and all_items is not None and "match_group" in all_items.columns:
             siblings = all_items[(all_items["match_group"] == group) & (all_items["item_id"] != item["item_id"])]
