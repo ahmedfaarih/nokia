@@ -114,15 +114,22 @@ h1, h2, h3 {{color:{NAVY}; letter-spacing:-.015em}}
 /* floating chat bubble, bottom-right, classic website widget style - icon only, no label text */
 .st-key-global_chat_popover {{position:fixed; right:28px; bottom:28px; z-index:1000}}
 .st-key-global_chat_popover button {{
-  width:56px; height:56px; border-radius:50% !important; padding:0 !important;
+  position:relative !important; width:56px; height:56px; border-radius:50% !important; padding:0 !important;
   background:{GRAD} !important; border:none !important; box-shadow:0 10px 28px rgba(0,17,53,.32);
-  display:flex; align-items:center; justify-content:center;
   transition:transform .18s ease, box-shadow .18s ease}}
 .st-key-global_chat_popover button p {{display:none}}
-.st-key-global_chat_popover button [data-testid="stIconMaterial"] {{color:white; font-size:1.5rem}}
+/* pin the icon dead-center on the button itself, ignoring whatever padding/margin Streamlit's
+   internal tooltip-wrapper spans carry - flexbox centering alone left it visibly off-center */
+.st-key-global_chat_popover button [data-testid="stIconMaterial"] {{
+  position:absolute !important; top:50% !important; left:50% !important;
+  transform:translate(-50%, -50%) !important; margin:0 !important;
+  color:white; font-size:1.5rem; line-height:1}}
 .st-key-global_chat_popover button:hover {{
   transform:translateY(-3px) scale(1.07); box-shadow:0 14px 34px rgba(0,17,53,.4)}}
-.st-key-global_chat_popover [data-testid="stPopoverBody"] {{min-width:360px}}
+.st-key-global_chat_popover [data-testid="stPopoverBody"] {{min-width:380px; max-width:380px}}
+.chat-head {{display:flex; align-items:center; gap:10px; margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid {LINE}}}
+.chat-title {{font-weight:700; color:{NAVY}; font-size:.95rem}}
+.chat-sub {{color:{GREY}; font-size:.78rem}}
 /* hide only the popover's own expand_more/less chevron, not our forum icon - the chevron sits
    one DOM level shallower than the icon (which is wrapped an extra level by the tooltip) */
 .st-key-global_chat_popover button[data-testid="stPopoverButton"] > div > div > span > span[data-testid="stIconMaterial"] {{display:none !important}}
@@ -299,7 +306,9 @@ def chat_bubble(heading: str, history: list, context_fn, input_key: str, placeho
     in the app - the whole dataset on the dashboard, the group on a drill-in page, or a single
     item once you've selected one - but it's always the same bubble, not a separate widget per view."""
     with st.popover("Chat", icon=":material/forum:", help=heading, key="global_chat_popover"):
-        st.markdown(f"**{heading}**")
+        st.markdown(f"<div class='chat-head'><div class='mark'></div><div>"
+                    f"<div class='chat-title'>ReconRadar</div><div class='chat-sub'>{html.escape(heading)}</div>"
+                    f"</div></div>", unsafe_allow_html=True)
         if not ai_ready():
             st.caption("Set up an LLM under **AI settings** (top right) to ask questions about this.")
             return
